@@ -2,7 +2,7 @@
 #define USER_CONFIG_H
 
 // WiFi credentials
-#define WIFI_SSID     "Xiaomi_6880"
+#define WIFI_SSID     "Xiaomi_6880_24G"
 #define WIFI_PASSWORD "xiaomi6880"
 
 // TCP server port

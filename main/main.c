@@ -19,7 +19,7 @@
 #include "user_config.h"
 #include "lcd_bl_pwm_bsp.h"
 
-LV_FONT_DECLARE(font_terminal_24);
+LV_FONT_DECLARE(font_terminal_20);
 
 static const char *TAG = "terminal";
 
@@ -242,7 +242,7 @@ static void terminal_ui_init(void)
     // Status label (IP info) at top
     lv_obj_t *status = lv_label_create(lv_scr_act());
     lv_obj_set_style_text_color(status, lv_color_make(128, 128, 128), 0);
-    lv_obj_set_style_text_font(status, &font_terminal_24, 0);
+    lv_obj_set_style_text_font(status, &font_terminal_20, 0);
     lv_label_set_text_fmt(status, "Waiting for WiFi...");
     lv_obj_align(status, LV_ALIGN_TOP_LEFT, 5, 4);
     lv_obj_set_user_data(lv_scr_act(), status);
@@ -250,7 +250,7 @@ static void terminal_ui_init(void)
     // Terminal text area
     terminal_label = lv_label_create(lv_scr_act());
     lv_obj_set_style_text_color(terminal_label, lv_color_make(0, 255, 0), 0);
-    lv_obj_set_style_text_font(terminal_label, &font_terminal_24, 0);
+    lv_obj_set_style_text_font(terminal_label, &font_terminal_20, 0);
     lv_obj_set_width(terminal_label, LCD_V_RES - 10);
     lv_label_set_long_mode(terminal_label, LV_LABEL_LONG_WRAP);
     lv_label_set_text(terminal_label, "Waiting for data...");
