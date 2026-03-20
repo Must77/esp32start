@@ -19,6 +19,8 @@
 #include "user_config.h"
 #include "lcd_bl_pwm_bsp.h"
 
+LV_FONT_DECLARE(font_terminal_24);
+
 static const char *TAG = "terminal";
 
 static SemaphoreHandle_t lvgl_mux = NULL;
@@ -211,6 +213,8 @@ static void lvgl_display_init(esp_lcd_panel_handle_t panel)
     disp_drv.ver_res = LCD_V_RES;
     disp_drv.flush_cb = lvgl_flush_cb;
     disp_drv.user_data = panel;
+    disp_drv.sw_rotate = 1;
+    disp_drv.rotated = LV_DISP_ROT_90;
     lv_disp_drv_register(&disp_drv);
 
     esp_timer_handle_t tick_timer;
@@ -233,30 +237,24 @@ static void terminal_ui_init(void)
     // Black background
     lv_obj_set_style_bg_color(lv_scr_act(), lv_color_black(), 0);
 
-    // Header: show IP and port
-    lv_obj_t *header = lv_label_create(lv_scr_act());
-    lv_obj_set_style_text_color(header, lv_color_make(0, 255, 0), 0);
-    lv_obj_set_style_text_font(header, &lv_font_montserrat_16, 0);
-    lv_label_set_text(header, "Terminal Display");
-    lv_obj_align(header, LV_ALIGN_TOP_MID, 0, 4);
+    // After rotation: logical width=LCD_V_RES(820), height=LCD_H_RES(320)
 
-    // Status label (IP info)
+    // Status label (IP info) at top
     lv_obj_t *status = lv_label_create(lv_scr_act());
     lv_obj_set_style_text_color(status, lv_color_make(128, 128, 128), 0);
-    lv_obj_set_style_text_font(status, &lv_font_montserrat_12, 0);
+    lv_obj_set_style_text_font(status, &font_terminal_24, 0);
     lv_label_set_text_fmt(status, "Waiting for WiFi...");
-    lv_obj_align(status, LV_ALIGN_TOP_MID, 0, 24);
-    // Store status label as user_data on screen so we can update it
+    lv_obj_align(status, LV_ALIGN_TOP_LEFT, 5, 4);
     lv_obj_set_user_data(lv_scr_act(), status);
 
     // Terminal text area
     terminal_label = lv_label_create(lv_scr_act());
     lv_obj_set_style_text_color(terminal_label, lv_color_make(0, 255, 0), 0);
-    lv_obj_set_style_text_font(terminal_label, &lv_font_montserrat_12, 0);
-    lv_obj_set_width(terminal_label, LCD_H_RES - 10);
+    lv_obj_set_style_text_font(terminal_label, &font_terminal_24, 0);
+    lv_obj_set_width(terminal_label, LCD_V_RES - 10);
     lv_label_set_long_mode(terminal_label, LV_LABEL_LONG_WRAP);
-    lv_label_set_text(terminal_label, "Waiting for data on TCP port...");
-    lv_obj_align(terminal_label, LV_ALIGN_TOP_LEFT, 5, 44);
+    lv_label_set_text(terminal_label, "Waiting for data...");
+    lv_obj_align(terminal_label, LV_ALIGN_TOP_LEFT, 5, 28);
 
     snprintf(terminal_buf, sizeof(terminal_buf), "Waiting for data...");
 }
@@ -377,6 +375,10 @@ static void tcp_server_task(void *arg)
             }
 
             ESP_LOGI(TAG, "Client connected");
+
+            // Set receive timeout so we don't block forever
+            struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
+            setsockopt(client_sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
             // Read all data from this connection
             int total = 0;
