@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <string.h>
+#include <dirent.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -9,24 +10,17 @@
 #include "esp_lcd_panel_rgb.h"
 #include "esp_timer.h"
 #include "esp_log.h"
-#include "esp_wifi.h"
-#include "esp_event.h"
-#include "esp_netif.h"
-#include "nvs_flash.h"
-#include "lwip/sockets.h"
+#include "esp_vfs_fat.h"
+#include "sdmmc_cmd.h"
+#include "driver/sdmmc_host.h"
 #include "driver/gpio.h"
 #include "lvgl.h"
 #include "user_config.h"
 #include "lcd_bl_pwm_bsp.h"
 
-LV_FONT_DECLARE(font_terminal_20);
-
-static const char *TAG = "terminal";
+static const char *TAG = "imgview";
 
 static SemaphoreHandle_t lvgl_mux = NULL;
-static lv_obj_t *terminal_label = NULL;
-static char terminal_buf[4096];
-static char ip_addr_str[20] = "...";
 
 // ============================================================
 // ST7701 LCD init commands (from vendor demo)
@@ -83,10 +77,7 @@ static const st7701_lcd_init_cmd_t lcd_init_cmds[] = {
 // ============================================================
 // LVGL helpers
 // ============================================================
-static void lvgl_tick_cb(void *arg)
-{
-    lv_tick_inc(LVGL_TICK_PERIOD_MS);
-}
+static void lvgl_tick_cb(void *arg) { lv_tick_inc(LVGL_TICK_PERIOD_MS); }
 
 static void lvgl_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *color_map)
 {
@@ -101,10 +92,7 @@ static bool lvgl_lock(int timeout_ms)
     return xSemaphoreTake(lvgl_mux, ticks) == pdTRUE;
 }
 
-static void lvgl_unlock(void)
-{
-    xSemaphoreGive(lvgl_mux);
-}
+static void lvgl_unlock(void) { xSemaphoreGive(lvgl_mux); }
 
 static void lvgl_port_task(void *arg)
 {
@@ -118,6 +106,60 @@ static void lvgl_port_task(void *arg)
         if (delay_ms < LVGL_TASK_MIN_DELAY_MS) delay_ms = LVGL_TASK_MIN_DELAY_MS;
         vTaskDelay(pdMS_TO_TICKS(delay_ms));
     }
+}
+
+// ============================================================
+// LVGL filesystem driver (POSIX)
+// ============================================================
+static void *fs_open(lv_fs_drv_t *drv, const char *path, lv_fs_mode_t mode)
+{
+    (void)drv;
+    const char *flags = (mode == LV_FS_MODE_WR) ? "wb" : "rb";
+    return fopen(path, flags);
+}
+
+static lv_fs_res_t fs_close(lv_fs_drv_t *drv, void *fp)
+{
+    (void)drv;
+    fclose((FILE *)fp);
+    return LV_FS_RES_OK;
+}
+
+static lv_fs_res_t fs_read(lv_fs_drv_t *drv, void *fp, void *buf, uint32_t btr, uint32_t *br)
+{
+    (void)drv;
+    *br = fread(buf, 1, btr, (FILE *)fp);
+    return LV_FS_RES_OK;
+}
+
+static lv_fs_res_t fs_seek(lv_fs_drv_t *drv, void *fp, uint32_t pos, lv_fs_whence_t whence)
+{
+    (void)drv;
+    int w = SEEK_SET;
+    if (whence == LV_FS_SEEK_CUR) w = SEEK_CUR;
+    else if (whence == LV_FS_SEEK_END) w = SEEK_END;
+    fseek((FILE *)fp, pos, w);
+    return LV_FS_RES_OK;
+}
+
+static lv_fs_res_t fs_tell(lv_fs_drv_t *drv, void *fp, uint32_t *pos)
+{
+    (void)drv;
+    *pos = ftell((FILE *)fp);
+    return LV_FS_RES_OK;
+}
+
+static void lvgl_fs_init(void)
+{
+    static lv_fs_drv_t drv;
+    lv_fs_drv_init(&drv);
+    drv.letter = 'S';
+    drv.open_cb = fs_open;
+    drv.close_cb = fs_close;
+    drv.read_cb = fs_read;
+    drv.seek_cb = fs_seek;
+    drv.tell_cb = fs_tell;
+    lv_fs_drv_register(&drv);
 }
 
 // ============================================================
@@ -213,8 +255,6 @@ static void lvgl_display_init(esp_lcd_panel_handle_t panel)
     disp_drv.ver_res = LCD_V_RES;
     disp_drv.flush_cb = lvgl_flush_cb;
     disp_drv.user_data = panel;
-    disp_drv.sw_rotate = 1;
-    disp_drv.rotated = LV_DISP_ROT_90;
     lv_disp_drv_register(&disp_drv);
 
     esp_timer_handle_t tick_timer;
@@ -227,178 +267,40 @@ static void lvgl_display_init(esp_lcd_panel_handle_t panel)
 
     lvgl_mux = xSemaphoreCreateMutex();
     xTaskCreatePinnedToCore(lvgl_port_task, "LVGL", LVGL_TASK_STACK_SIZE, NULL, LVGL_TASK_PRIORITY, NULL, 1);
+
+    // Register POSIX filesystem driver for LVGL
+    lvgl_fs_init();
 }
 
 // ============================================================
-// Terminal UI
+// SD card init (pins shared with LCD SPI, init AFTER LCD)
 // ============================================================
-static void terminal_ui_init(void)
+static bool sdcard_init(void)
 {
-    // Black background
-    lv_obj_set_style_bg_color(lv_scr_act(), lv_color_black(), 0);
-
-    // After rotation: logical width=LCD_V_RES(820), height=LCD_H_RES(320)
-
-    // Status label (IP info) at top
-    lv_obj_t *status = lv_label_create(lv_scr_act());
-    lv_obj_set_style_text_color(status, lv_color_make(128, 128, 128), 0);
-    lv_obj_set_style_text_font(status, &font_terminal_20, 0);
-    lv_label_set_text_fmt(status, "Waiting for WiFi...");
-    lv_obj_align(status, LV_ALIGN_TOP_LEFT, 5, 4);
-    lv_obj_set_user_data(lv_scr_act(), status);
-
-    // Terminal text area
-    terminal_label = lv_label_create(lv_scr_act());
-    lv_obj_set_style_text_color(terminal_label, lv_color_make(0, 255, 0), 0);
-    lv_obj_set_style_text_font(terminal_label, &font_terminal_20, 0);
-    lv_obj_set_width(terminal_label, LCD_V_RES - 10);
-    lv_label_set_long_mode(terminal_label, LV_LABEL_LONG_WRAP);
-    lv_label_set_text(terminal_label, "Waiting for data...");
-    lv_obj_align(terminal_label, LV_ALIGN_TOP_LEFT, 5, 28);
-
-    snprintf(terminal_buf, sizeof(terminal_buf), "Waiting for data...");
-}
-
-static void terminal_update_text(const char *text)
-{
-    if (lvgl_lock(100)) {
-        snprintf(terminal_buf, sizeof(terminal_buf), "%s", text);
-        lv_label_set_text(terminal_label, terminal_buf);
-        lvgl_unlock();
-    }
-}
-
-static void terminal_update_status(const char *text)
-{
-    if (lvgl_lock(100)) {
-        lv_obj_t *status = (lv_obj_t *)lv_obj_get_user_data(lv_scr_act());
-        if (status) {
-            lv_label_set_text(status, text);
-        }
-        lvgl_unlock();
-    }
-}
-
-// ============================================================
-// WiFi
-// ============================================================
-static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
-{
-    if (id == WIFI_EVENT_STA_START) {
-        esp_wifi_connect();
-    } else if (id == WIFI_EVENT_STA_DISCONNECTED) {
-        ESP_LOGW(TAG, "WiFi disconnected, reconnecting...");
-        terminal_update_status("WiFi disconnected, reconnecting...");
-        esp_wifi_connect();
-    } else if (id == IP_EVENT_STA_GOT_IP) {
-        ip_event_got_ip_t *event = (ip_event_got_ip_t *)data;
-        snprintf(ip_addr_str, sizeof(ip_addr_str), IPSTR, IP2STR(&event->ip_info.ip));
-        ESP_LOGI(TAG, "Got IP: %s", ip_addr_str);
-        char status_text[64];
-        snprintf(status_text, sizeof(status_text), "IP: %s  Port: %d", ip_addr_str, TCP_SERVER_PORT);
-        terminal_update_status(status_text);
-    }
-}
-
-static void wifi_init(void)
-{
-    ESP_ERROR_CHECK(nvs_flash_init());
-    ESP_ERROR_CHECK(esp_netif_init());
-    ESP_ERROR_CHECK(esp_event_loop_create_default());
-    esp_netif_create_default_wifi_sta();
-
-    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
-
-    esp_event_handler_instance_t any_wifi, got_ip;
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL, &any_wifi));
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL, &got_ip));
-
-    wifi_config_t wifi_config = {
-        .sta = {
-            .ssid = WIFI_SSID,
-            .password = WIFI_PASSWORD,
-        },
+    esp_vfs_fat_sdmmc_mount_config_t mount_config = {
+        .format_if_mount_failed = false,
+        .max_files = 5,
+        .allocation_unit_size = 16 * 1024,
     };
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
-    ESP_ERROR_CHECK(esp_wifi_start());
-}
 
-// ============================================================
-// TCP server
-// ============================================================
-static void tcp_server_task(void *arg)
-{
-    char rx_buf[4096];
+    sdmmc_host_t host = SDMMC_HOST_DEFAULT();
+    host.max_freq_khz = SDMMC_FREQ_HIGHSPEED;
 
-    while (1) {
-        int listen_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
-        if (listen_sock < 0) {
-            ESP_LOGE(TAG, "Failed to create socket");
-            vTaskDelay(pdMS_TO_TICKS(3000));
-            continue;
-        }
+    sdmmc_slot_config_t slot_config = SDMMC_SLOT_CONFIG_DEFAULT();
+    slot_config.width = 1;
+    slot_config.clk = SDMMC_CLK_PIN;
+    slot_config.cmd = SDMMC_CMD_PIN;
+    slot_config.d0 = SDMMC_D0_PIN;
 
-        int opt = 1;
-        setsockopt(listen_sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-        struct sockaddr_in addr = {
-            .sin_family = AF_INET,
-            .sin_port = htons(TCP_SERVER_PORT),
-            .sin_addr.s_addr = htonl(INADDR_ANY),
-        };
-
-        if (bind(listen_sock, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-            ESP_LOGE(TAG, "Bind failed");
-            close(listen_sock);
-            vTaskDelay(pdMS_TO_TICKS(3000));
-            continue;
-        }
-
-        if (listen(listen_sock, 1) != 0) {
-            ESP_LOGE(TAG, "Listen failed");
-            close(listen_sock);
-            vTaskDelay(pdMS_TO_TICKS(3000));
-            continue;
-        }
-
-        ESP_LOGI(TAG, "TCP server listening on port %d", TCP_SERVER_PORT);
-
-        while (1) {
-            struct sockaddr_in client_addr;
-            socklen_t client_len = sizeof(client_addr);
-            int client_sock = accept(listen_sock, (struct sockaddr *)&client_addr, &client_len);
-            if (client_sock < 0) {
-                ESP_LOGE(TAG, "Accept failed");
-                break;
-            }
-
-            ESP_LOGI(TAG, "Client connected");
-
-            // Set receive timeout so we don't block forever
-            struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
-            setsockopt(client_sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
-            // Read all data from this connection
-            int total = 0;
-            int len;
-            while ((len = recv(client_sock, rx_buf + total, sizeof(rx_buf) - total - 1, 0)) > 0) {
-                total += len;
-                if (total >= (int)sizeof(rx_buf) - 1) break;
-            }
-
-            if (total > 0) {
-                rx_buf[total] = '\0';
-                ESP_LOGI(TAG, "Received %d bytes", total);
-                terminal_update_text(rx_buf);
-            }
-
-            close(client_sock);
-        }
-
-        close(listen_sock);
+    sdmmc_card_t *card = NULL;
+    esp_err_t ret = esp_vfs_fat_sdmmc_mount("/sdcard", &host, &slot_config, &mount_config, &card);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "SD card mount failed: %s", esp_err_to_name(ret));
+        return false;
     }
+
+    sdmmc_card_print_info(stdout, card);
+    return true;
 }
 
 // ============================================================
@@ -406,24 +308,37 @@ static void tcp_server_task(void *arg)
 // ============================================================
 void app_main(void)
 {
-    // Backlight on
     lcd_bl_pwm_bsp_init(LCD_PWM_MODE_255);
 
-    // Init LCD hardware
+    // Init LCD (must be before SD card — shared pins)
     esp_lcd_panel_handle_t panel = lcd_init();
-
-    // Init LVGL display
     lvgl_display_init(panel);
 
-    // Create terminal UI
+    // Init SD card
+    if (!sdcard_init()) {
+        if (lvgl_lock(-1)) {
+            lv_obj_set_style_bg_color(lv_scr_act(), lv_color_black(), 0);
+            lv_obj_t *label = lv_label_create(lv_scr_act());
+            lv_obj_set_style_text_color(label, lv_color_make(255, 0, 0), 0);
+            lv_label_set_text(label, "SD card mount failed!");
+            lv_obj_align(label, LV_ALIGN_CENTER, 0, 0);
+            lvgl_unlock();
+        }
+        return;
+    }
+
+    ESP_LOGI(TAG, "SD card mounted");
+
+    // Display SJPG from SD card via LVGL filesystem driver
     if (lvgl_lock(-1)) {
-        terminal_ui_init();
+        lv_obj_set_style_bg_color(lv_scr_act(), lv_color_black(), 0);
+
+        lv_obj_t *img = lv_img_create(lv_scr_act());
+        lv_img_set_src(img, "S:/sdcard/gladiia.sjpg");
+        lv_obj_align(img, LV_ALIGN_CENTER, 0, 0);
+
         lvgl_unlock();
     }
 
-    // Init WiFi
-    wifi_init();
-
-    // Start TCP server
-    xTaskCreatePinnedToCore(tcp_server_task, "tcp_server", 8 * 1024, NULL, 4, NULL, 0);
+    ESP_LOGI(TAG, "Image displayed");
 }

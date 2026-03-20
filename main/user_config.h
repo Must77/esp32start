@@ -43,6 +43,11 @@
 #define LCD_IO_RGB_B3      (gpio_num_t)48
 #define LCD_IO_RGB_B4      (gpio_num_t)47
 
+// SD card pins (shared with LCD SPI: GPIO1=CLK, GPIO2=CMD)
+#define SDMMC_CLK_PIN   (gpio_num_t)1
+#define SDMMC_CMD_PIN   (gpio_num_t)2
+#define SDMMC_D0_PIN    (gpio_num_t)42
+
 // LVGL task config
 #define LVGL_TICK_PERIOD_MS    2
 #define LVGL_TASK_MAX_DELAY_MS 500
